@@ -1,48 +1,44 @@
 import "./config";
-import makeWASocket, {
-  useMultiFileAuthState,
-  makeCacheableSignalKeyStore,
-  fetchLatestBaileysVersion,
-  Browsers,
-} from "baileys";
-import { Boom } from "@hapi/boom";
-import pino from "pino";
+import { fetchLatestBaileysVersion } from "baileys";
 import NodeCache from "@cacheable/node-cache";
 
-import serialize, { Client } from "#lib/serialize.js";
-import { getEventDB } from "#db/events.js";
-import { getMessageDB } from "#db/message.js";
-
-const logger = pino({ level: "silent" });
 const msgRetryCounterCache = new NodeCache();
-const evDB = getEventDB();
-const msgDB = getMessageDB();
+import makeWASocket from "#lib/serialize.js";
+import authState from "#lib/authState.js";
+import { getEventDB } from "#db/events.js";
 
-async function startBot() {
-  const { state, saveCreds } = await useMultiFileAuthState("sessions");
+import handleContact from "#events/contacts.js";
+import handleConnection from "#events/connection.js";
+import handleMessage from "#events/message.js";
+
+const evDB = getEventDB();
+
+export async function startBot() {
+  const { auth, saveCreds } = await authState();
   const { version } = await fetchLatestBaileysVersion();
 
-  const conn = makeWASocket({
+  const conn = await makeWASocket({
+    auth,
     version,
-    logger,
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger),
-    },
-    browser: Browsers.ubuntu("Edge"),
+    markOnlineOnConnect: true,
+    syncFullHistory: true,
+    retryRequestDelayMs: 250,
+    maxMsgRetryCount: 5,
+    emitOwnEvents: true,
+    fireInitQueries: true,
     msgRetryCounterCache,
-  });
-
-  await Client(conn);
-
-  conn.logger = pino({
-    transport: {
-      target: "pino-pretty",
-      options: {
-        colorize: true,
-      },
+    enableAutoSessionRecreation: true,
+    enableRecentMessageCache: true,
+    appStateMacVerification: {
+      patch: false,
+      snapshot: false,
     },
+    transactionOpts: { maxCommitRetries: 10, delayBetweenTriesMs: 3000 },
   });
+
+  handleContact(conn, evDB);
+  handleConnection(conn);
+  handleMessage(conn);
 
   if (!conn.authState.creds.registered) {
     setTimeout(async () => {
@@ -55,122 +51,7 @@ async function startBot() {
     }, 3000);
   }
 
-  conn.ev.on("lid-mapping.update", ({ pn, lid }) => {
-    evDB.insert("lidMapping", {
-      pn,
-      lid,
-      createdAt: Date.now(),
-    });
-  });
-
-  conn.ev.on("contacts.upsert", (contacts) => {
-    for (let c of contacts) {
-      evDB.insert("contacts", {
-        id: c.id,
-        phoneNumber: c.phoneNumber,
-        name: c.name,
-        notify: c.notify,
-        verifiedName: c.verifiedName,
-        isContacts: 1,
-      });
-    }
-  });
-
-  conn.ev.on("contacts.update", (contacts) => {
-    for (let c of contacts) {
-      const contact = evDB
-        .query("SELECT * FROM contacts WHERE id = ?")
-        .get(c.id);
-
-      if (!contact) {
-        evDB.insert("contacts", {
-          id: c.id,
-          phoneNumber: c.phoneNumber,
-          name: c.name,
-          notify: c.notify,
-          verifiedName: c.verifiedName,
-          isContacts: 0,
-        });
-      } else {
-        evDB.update(
-          "contacts",
-          {
-            notify: c.notify,
-            verifiedName: c.verifiedName,
-          },
-          "id= ?",
-          c.id,
-        );
-      }
-    }
-  });
-
-  conn.ev.on("connection.update", async (update) => {
-    const { connection, lastDisconnect } = update;
-
-    if (connection === "close") {
-      const output = new Boom(lastDisconnect?.error)?.output;
-      const outMsg = output.payload.message;
-      const statusCode = output.statusCode;
-      if (output.payload) {
-        if ([428, 408, 440, 500, 515].includes(statusCode)) {
-          conn.logger.debug(outMsg);
-          conn.logger.info("Restarting...");
-          await startBot();
-        }
-        if ([401, 411, 403, 503].includes(statusCode)) {
-          conn.logger.fatal(outMsg);
-          process.exit(1);
-        }
-      }
-    } else if (connection === "open") {
-      conn.logger.info("✅ Bot berhasil terhubung ke WhatsApp!");
-    }
-  });
-
   conn.ev.on("creds.update", saveCreds);
-
-  let additionalNodes;
-  conn.ws.on("frame", async (node) => {
-    const ignoreTag = new Set([
-      "message",
-      "enc",
-      "hsm",
-      "verified_name",
-      "device-identity",
-      "quality_control",
-      "multicast",
-      "reporting",
-    ]);
-    additionalNodes = node?.content?.filter(
-      (v) => !ignoreTag.has(v?.tag) && v?.attrs?.type !== "skmsg",
-    );
-  });
-
-  conn.ev.on("messages.upsert", async ({ messages }) => {
-    const m = await serialize(conn, messages[0]);
-    m.additionalNodes = additionalNodes;
-    const ignoreType = new Set([
-      "secretEncryptedMessage",
-      "protocolMessage",
-      "call",
-      "senderKeyDistributionMessage",
-      "callLogMesssage",
-      "encCommentMessage",
-      "encEventResponseMessage",
-      "commentMessage",
-      "eventMessage",
-    ]);
-
-    if (ignoreType.has(m.type)) return;
-
-    msgDB.insert("upsert", {
-      id: m.id,
-      jid: m.sender,
-      message: m,
-    });
-    //console.log(m);
-  });
 }
 
 startBot();

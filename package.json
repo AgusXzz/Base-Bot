@@ -5,7 +5,8 @@
   "type": "module",
   "imports": {
     "#lib/*": "./lib/*",
-    "#db/*": "./lib/db/*"
+    "#db/*": "./lib/db/*",
+    "#events/*": "./lib/events/*"
   },
 
   "scripts": {
